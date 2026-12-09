@@ -43,6 +43,7 @@ class RealEnv:
             max_obs_buffer_size=30,
             camera_serial_numbers=None,
             camera_configs=None,
+            camera_names=('front_rgb', 'side_rgb', 'wrist_rgb'),  # obs keys, in camera_serial_numbers order
             obs_key_map=DEFAULT_OBS_KEY_MAP,
             obs_float32=False,
             # action
@@ -202,6 +203,7 @@ class RealEnv:
         self.n_obs_steps = n_obs_steps
         self.max_obs_buffer_size = max_obs_buffer_size
         self.obs_key_map = obs_key_map
+        self.camera_names = camera_names
         self.action_mode = action_mode
         # recording
         self.output_dir = output_dir
@@ -293,12 +295,7 @@ class RealEnv:
                     this_idx = is_before_idxs[-1]
                 this_idxs.append(this_idx)
             # remap key
-            if camera_idx == 0:
-                camera_obs[f'front_rgb'] = value['color'][this_idxs]
-            elif camera_idx == 1:
-                camera_obs[f'side_rgb'] = value['color'][this_idxs]
-            else:
-                camera_obs[f'wrist_rgb'] = value['color'][this_idxs]
+            camera_obs[self.camera_names[camera_idx]] = value['color'][this_idxs]
         
         # align robot obs
         robot_timestamps = last_robot_data['robot_receive_timestamp']

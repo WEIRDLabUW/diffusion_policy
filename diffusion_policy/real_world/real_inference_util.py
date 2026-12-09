@@ -1,45 +1,26 @@
-from typing import Dict, Callable, Tuple
+from typing import Dict, List, Tuple
 import numpy as np
-from diffusion_policy.common.cv2_util import get_image_transform
+import torch
+
+# Inputs of a UWLab RGB DAgger student (exported/policy.pt), in the order it was trained on.
+STUDENT_PROPRIO_KEYS = ('last_arm_action', 'last_gripper_action', 'arm_joint_pos', 'end_effector_pose')
+STUDENT_IMAGE_KEYS = ('side_rgb', 'wrist_rgb')
+STUDENT_IMAGE_RESOLUTION = (224, 224)  # (width, height)
 
 
-def get_real_obs_dict(
-        env_obs: Dict[str, np.ndarray], 
-        shape_meta: dict,
-        ) -> Dict[str, np.ndarray]:
-    obs_dict_np = dict()
-    obs_shape_meta = shape_meta['obs']
-    for key, attr in obs_shape_meta.items():
-        if 'rgb' in key:
-            this_imgs_in = env_obs[key]
-            t,hi,wi,ci = this_imgs_in.shape
-            co,ho,wo = attr['shape']
-            assert ci == co
-            out_imgs = this_imgs_in
-            if (ho != hi) or (wo != wi) or (this_imgs_in.dtype == np.uint8):
-                tf = get_image_transform(
-                    input_res=(wi,hi), 
-                    output_res=(wo,ho), 
-                    bgr_to_rgb=False)
-                out_imgs = np.stack([tf(x) for x in this_imgs_in])
-                if this_imgs_in.dtype == np.uint8:
-                    out_imgs = out_imgs.astype(np.float32) / 255
-            obs_dict_np[key] = np.moveaxis(out_imgs, -1, 1)
-        else:
-            obs_dict_np[key] = env_obs[key]
+def get_student_obs(
+        env_obs: Dict[str, np.ndarray],
+        device: torch.device,
+        ) -> Tuple[torch.Tensor, List[torch.Tensor]]:
+    """Latest RealEnv observation as the student's inputs.
 
-    return obs_dict_np
+    Returns:
+        proprio: (1, 19) previous raw action, arm joint positions and wrist_3_link pose in the base frame.
+        images: [side, wrist], each (1, 3, H, W) float32 RGB in [0, 1].
+    """
+    def to_tensor(x):
+        return torch.from_numpy(np.ascontiguousarray(x, dtype=np.float32)).unsqueeze(0).to(device)
 
-
-def get_real_obs_resolution(
-        shape_meta: dict
-        ) -> Tuple[int, int]:
-    out_res = None
-    obs_shape_meta = shape_meta['obs']
-    for key, attr in obs_shape_meta.items():
-        if 'rgb' in key:
-            co,ho,wo = attr['shape']
-            if out_res is None:
-                out_res = (wo, ho)
-            assert out_res == (wo, ho)
-    return out_res
+    proprio = np.concatenate([env_obs[key][-1] for key in STUDENT_PROPRIO_KEYS])
+    images = [np.moveaxis(env_obs[key][-1], -1, 0) for key in STUDENT_IMAGE_KEYS]
+    return to_tensor(proprio), [to_tensor(image) for image in images]

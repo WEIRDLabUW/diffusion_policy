@@ -2,7 +2,7 @@
 
 This is a fork of [Diffusion Policy](https://diffusion-policy.cs.columbia.edu/) used with [OmniReset](https://omnireset.github.io/) for sim-to-real transfer on UR5e/UR7e + Robotiq 2F-85. It adds:
 
-- **ResNet18-MLP Gaussian head policy** for vision-based control
+- **Real-robot evaluation** of the RGB DAgger students trained in [UWLab](https://github.com/uw-lab/UWLab)
 - **Real-robot control** via RTDE + OSC for UR5e/UR7e with Robotiq 2F-85 gripper
 - **Mello teleop** for demonstration collection and verification
 - **Camera calibration** scripts for Intel RealSense D415/D435/D455
@@ -24,20 +24,13 @@ pip install -e .
 python demo_real_robot.py -o data/demos --robot_ip 192.168.1.10
 ```
 
-### Train vision policy
-
-```bash
-python train.py \
-    --config-name train_mlp_sim2real_image_with_aux_loss_workspace.yaml \
-    --config-dir diffusion_policy/config \
-    task.dataset.dataset_dir=data/dataset.zarr
-```
-
 ### Deploy on real robot
+
+The vision policy is trained in UWLab with RGB DAgger. UWLab's `play.py` exports it to `exported/policy.pt` next to the checkpoint; copy that file to the robot machine. The evaluator reads the side and wrist cameras (set their serial numbers in `eval_real_robot.py`).
 
 ```bash
 python eval_real_robot.py \
-    -i data/outputs/.../latest.ckpt \
+    -i <path_to>/exported/policy.pt \
     -o data/eval \
     --robot_ip 192.168.1.10 -j
 ```
