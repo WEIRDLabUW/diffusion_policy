@@ -1,24 +1,21 @@
 """
+Evaluate a UWLab RGB DAgger student on the real robot.
+
 Usage:
-(robodiff)$ python eval_real_robot.py -i <ckpt_path> -o <save_dir> --robot_ip <ip_of_ur5>
+(robodiff)$ python eval_real_robot.py -i <exported/policy.pt> -o <save_dir> --robot_ip <ip_of_ur5>
 
-================ Human in control ==============
-Robot movement:
-Move your SpaceMouse to move the robot EEF (locked in xy plane).
-Press SpaceMouse right button to unlock z axis.
-Press SpaceMouse left button to enable rotation axes.
-
-Recording control:
-Click the opencv window (make sure it's in focus).
-Press "C" to start evaluation (hand control over to policy).
-Press "Q" to exit program.
+The input is the TorchScript student that UWLab's play.py writes to exported/policy.pt
+next to the checkpoint. It reads the side and wrist cameras.
 
 ================ Policy in control ==============
+The policy takes control as soon as the script is ready.
 Make sure you can hit the robot hardware emergency-stop button quickly! 
 
 Recording control:
-Press "S" to stop evaluation and gain control back.
+Click the opencv window (make sure it's in focus).
+Press "S" to end the episode and start the next one.
 Press "R" to reset robot to initial position and start new trajectory.
+Press "G" to open the gripper for a few steps.
 """
 
 # %%
@@ -29,21 +26,14 @@ import cv2
 import numpy as np
 import torch
 import json
-import dill
-import hydra
 import pathlib
-import skvideo.io
-from omegaconf import OmegaConf
 from diffusion_policy.real_world.real_env import RealEnv
-from diffusion_policy.real_world.spacemouse_shared_memory import Spacemouse
 from diffusion_policy.common.precise_sleep import precise_wait
 from diffusion_policy.real_world.real_inference_util import (
-    get_real_obs_resolution, 
-    get_real_obs_dict
+    STUDENT_IMAGE_KEYS,
+    STUDENT_IMAGE_RESOLUTION,
+    get_student_obs
 )
-from diffusion_policy.common.pytorch_util import dict_apply
-from diffusion_policy.workspace.base_workspace import BaseWorkspace
-from diffusion_policy.policy.base_image_policy import BaseImagePolicy
 
 # Add imageio import for video saving
 import imageio
@@ -51,27 +41,6 @@ from scipy.spatial.transform import Rotation as R
 
 # Calibrated FK matching simulation (wrist_3_link in REP-103 base_link frame)
 from diffusion_policy.real_world.ur5e_kinematics import get_ee_pose, quat_to_axis_angle, apply_delta_pose
-
-# Robomimic imports
-import robomimic.utils.torch_utils as TorchUtils
-
-OmegaConf.register_new_resolver("eval", eval, replace=True)
-
-
-def compute_binary_contact(tcp_force, threshold):
-    """Compute binary contact from TCP force/torque sensor.
-    
-    Mirrors sim's binary_force_contact: ||F[:3]|| > threshold -> 1.0 else 0.0.
-    
-    Args:
-        tcp_force: (n_obs_steps, 6) wrench [Fx,Fy,Fz,Tx,Ty,Tz] from UR F/T sensor
-        threshold: Force norm threshold in Newtons
-    Returns:
-        binary_contact: (n_obs_steps, 1) float32
-    """
-    force_norm = np.linalg.norm(tcp_force[:, :3], axis=-1)
-    contact = (force_norm > threshold).astype(np.float32)
-    return contact[:, None]
 
 
 def compute_calibrated_ee_pose(joint_positions):
@@ -97,15 +66,12 @@ def compute_calibrated_ee_pose(joint_positions):
 
 
 @click.command()
-@click.option('--input', '-i', required=True, help='Path to checkpoint')
+@click.option('--input', '-i', required=True,
+              help="Student exported by UWLab's play.py (exported/policy.pt)")
 @click.option('--output', '-o', required=True, 
               help='Directory to save recording')
 @click.option('--robot_ip', '-ri', required=True, 
               help="UR5's IP address e.g. 192.168.1.10")
-@click.option('--match_dataset', '-m', default=None, 
-              help='Dataset used to overlay and adjust initial condition')
-@click.option('--match_episode', '-me', default=None, type=int, 
-              help='Match specific episode from the match dataset')
 @click.option('--vis_camera_idx', default=0, type=int, 
               help="Which RealSense camera to visualize.")
 @click.option('--init_joints', '-j', is_flag=True, default=False, 
@@ -121,18 +87,15 @@ def compute_calibrated_ee_pose(joint_positions):
               help='Save video of concatenated camera views.')
 @click.option('--action_noise', default=0.0, type=float,
               help='Std of Gaussian noise added to raw arm actions (pre-scale).')
-@click.option('--contact_threshold', default=5.0, type=float,
-              help='Force norm (N) threshold for binary_contact obs. '
-                   'Sim uses 25.0 on joint wrench; real F/T sensor differs.')
 @click.option('--collect_sysid', default=None, type=str,
               help='Save on-policy sysid data to .pt file (joint traj + OSC targets)')
-def main(input, output, robot_ip, match_dataset, match_episode,
+def main(input, output, robot_ip,
          vis_camera_idx, init_joints, 
          steps_per_inference, max_duration,
-         frequency, save_video, action_noise, contact_threshold,
+         frequency, save_video, action_noise,
          collect_sysid):
-    # Per-axis Cartesian scale matching simulation DiffIK config
-    CARTESIAN_SCALE = np.array([0.01, 0.01, 0.002, 0.02, 0.02, 0.2])
+    # Per-axis Cartesian scale of the simulation's relative OSC action (UWLab UR7E_ROBOTIQ_2F85_RELATIVE_OSC)
+    CARTESIAN_SCALE = np.array([0.02, 0.02, 0.02, 0.02, 0.02, 0.2])
     print(f"Cartesian OSC scale: {CARTESIAN_SCALE}")
 
     # Sysid data collection state
@@ -157,79 +120,40 @@ def main(input, output, robot_ip, match_dataset, match_episode,
         }, collect_sysid)
         print(f"\nSaved sysid data ({n} policy steps at {frequency}Hz) to: {collect_sysid}")
 
-    # load match_dataset
-    match_camera_idx = 0
-    episode_first_frame_map = dict()
-    if match_dataset is not None:
-        match_dir = pathlib.Path(match_dataset)
-        match_video_dir = match_dir.joinpath('videos')
-        for vid_dir in match_video_dir.glob("*/"):
-            episode_idx = int(vid_dir.stem)
-            match_video_path = vid_dir.joinpath(f'{match_camera_idx}.mp4')
-            if match_video_path.exists():
-                frames = skvideo.io.vread(
-                    str(match_video_path), num_frames=1)
-                episode_first_frame_map[episode_idx] = frames[0]
-    print(f"Loaded initial frame for {len(episode_first_frame_map)} episodes")
-    
-    # load checkpoint
-    device = TorchUtils.get_torch_device(try_to_use_cuda=True)
+    # load the student: policy(proprio, [side_rgb, wrist_rgb]) -> action, one step in and one step out
+    device = torch.device('cuda' if torch.cuda.is_available() else 'cpu')
     configs = [
-        json.load(open("diffusion_policy/real_world/realsense_config/"
-                      "455_front.json")),
         json.load(open("diffusion_policy/real_world/realsense_config/"
                       "435_side.json")),
         json.load(open("diffusion_policy/real_world/realsense_config/"
                       "415_wrist.json"))
     ]
-
-    ckpt_path = input
-    payload = torch.load(open(ckpt_path, 'rb'), pickle_module=dill)
-    cfg = payload['cfg']
-    cls = hydra.utils.get_class(cfg._target_)
-    cfg['policy']['obs_encoder']['extra_randomizations'] = []
-    workspace = cls(cfg)
-    workspace: BaseWorkspace
-    workspace.load_payload(payload, exclude_keys=None, include_keys=None)
-
-    # hacks for method-specific setup.
-    policy: BaseImagePolicy
-    policy = workspace.model
-    if cfg.training.use_ema:
-        policy = workspace.ema_model
-
-    policy.eval().to(device)
-
-    # Diffusion-specific overrides (no-op for MLP policies)
-    if hasattr(policy, 'num_inference_steps'):
-        policy.num_inference_steps = 16  # DDIM inference iterations
-        policy.n_action_steps = policy.horizon - policy.n_obs_steps + 1
+    policy = torch.jit.load(input, map_location=device).eval()
 
     # setup experiments
     dt = 1/frequency
-    obs_res = get_real_obs_resolution(cfg['task']['shape_meta'])
-    n_obs_steps = cfg['n_obs_steps']
-    n_action_steps = cfg['n_action_steps']
+    n_obs_steps = 1
+    n_action_steps = 1
     print("n_obs_steps: ", n_obs_steps)
     print("steps_per_inference: ", steps_per_inference)
     print("n_action_steps: ", n_action_steps)
 
     with SharedMemoryManager() as shm_manager:
-        with Spacemouse(shm_manager=shm_manager) as sm, RealEnv(
+        with RealEnv(
             output_dir=output, 
             robot_ip=robot_ip, 
             frequency=frequency,
             n_obs_steps=n_obs_steps,
-            obs_image_resolution=obs_res,
+            obs_image_resolution=STUDENT_IMAGE_RESOLUTION,
             obs_float32=True,
             init_joints=init_joints,
             enable_multi_cam_vis=True,
             record_raw_video=True,
             rolling_action_buffer=True,
             action_mode='cartesian',
-            camera_serial_numbers=['215122255213', '832112070487',
-                                  '746112060198'],
+            camera_serial_numbers=['832112070487', '746112060198'],
             camera_configs=configs,
+            camera_names=STUDENT_IMAGE_KEYS,
             # number of threads per camera view for video recording (H.264)
             thread_per_video=3,
             # video recording quality, lower is better (but slower).
@@ -242,28 +166,13 @@ def main(input, output, robot_ip, match_dataset, match_episode,
             time.sleep(5.0)
 
             print("Warming up policy inference")
-            print(f"Contact threshold: {contact_threshold} N")
             obs = env.get_obs()
             # Override EE pose with calibrated FK (wrist_3_link in REP-103 frame)
             obs['end_effector_pose'] = compute_calibrated_ee_pose(obs['arm_joint_pos'])
-            if 'tcp_force' in obs:
-                obs['binary_contact'] = compute_binary_contact(obs['tcp_force'], contact_threshold)
 
             with torch.no_grad():
-                policy.reset()
-                obs_dict_np = get_real_obs_dict(
-                    env_obs=obs, shape_meta=cfg['shape_meta'])
-                obs_dict = dict_apply(obs_dict_np,
-                    lambda x: torch.from_numpy(x).unsqueeze(0).to(device))
-                try:
-                    result = policy.predict_action(obs_dict)
-                    action = result['action'][0].detach().to('cpu').numpy()
-                    del result
-                except Exception as e:
-                    print(e)
-                    # Handle case where result might not be defined
-                    if 'result' in locals():
-                        del result
+                action = policy(*get_student_obs(obs, device)).to('cpu').numpy()
+                assert action.shape == (1, 7), action.shape
 
             print('Ready!')
             time.sleep(1.0)
@@ -293,7 +202,6 @@ def main(input, output, robot_ip, match_dataset, match_episode,
                 # ========== policy control loop ==============
                 try:
                     # start episode
-                    policy.reset()
                     start_delay = 1.0
                     eval_t_start = time.time() + start_delay
                     t_start = time.monotonic() + start_delay
@@ -319,12 +227,10 @@ def main(input, output, robot_ip, match_dataset, match_episode,
                         obs_timestamps = obs['timestamp']
                         # Override EE pose with calibrated FK (wrist_3_link in REP-103 frame)
                         obs['end_effector_pose'] = compute_calibrated_ee_pose(obs['arm_joint_pos'])
-                        if 'tcp_force' in obs:
-                            obs['binary_contact'] = compute_binary_contact(obs['tcp_force'], contact_threshold)
 
                         # Capture frames for video if enabled (streamed to disk in real-time)
                         if save_video:
-                            camera_names = ['front_rgb', 'side_rgb', 'wrist_rgb']
+                            camera_names = STUDENT_IMAGE_KEYS
                             imgs = []
                             for cam_name in camera_names:
                                 if cam_name in obs:
@@ -332,7 +238,7 @@ def main(input, output, robot_ip, match_dataset, match_episode,
                                     if img.dtype == np.float32 or img.dtype == np.float64:
                                         img = (img * 255).clip(0, 255).astype(np.uint8)
                                     imgs.append(img)
-                            if len(imgs) == 3:
+                            if len(imgs) == len(camera_names):
                                 frame = np.concatenate(imgs, axis=1)
                                 if episode_video_writer is not None:
                                     episode_video_writer.append_data(frame)
@@ -341,13 +247,7 @@ def main(input, output, robot_ip, match_dataset, match_episode,
 
                         # run inference
                         with torch.no_grad():
-                            obs_dict_np = get_real_obs_dict(
-                                env_obs=obs, shape_meta=cfg['shape_meta']
-                            )
-                            obs_dict = dict_apply(obs_dict_np,
-                                lambda x: torch.from_numpy(x).unsqueeze(0).to(device))
-                            result = policy.predict_action(obs_dict)
-                            action = result['action'][0:1].detach().to('cpu').numpy()
+                            action = policy(*get_student_obs(obs, device)).to('cpu').numpy()
                         
                         # action shape: (N, 7) where [:, :6] is Cartesian delta, [:, 6] is gripper
                         raw_arm_action = action[:, :6]  # Raw network output (pre-scale)
@@ -462,9 +362,6 @@ def main(input, output, robot_ip, match_dataset, match_episode,
                                 episode_video_writer.close()
                                 episode_video_writer = None
                                 print(f"  Episode video saved.")
-                            
-                            # Reset policy state
-                            policy.reset()
                             
                             # Move robot to initial position
                             env.robot.reset_to_initial_position()
